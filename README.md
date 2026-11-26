@@ -310,6 +310,9 @@ systemctl enable --now drime-s3gw-scrub.timer drime-s3gw-index-backup.timer
   - No PBS request waits longer than `request_deadline` (default 150 s), retries included. If
     Drime accepts connections but stops answering, the backup fails within minutes instead of
     hanging. VM backups should use fleecing (see Hardening), so the guest never waits for this.
+  - Deletes (PBS garbage collection): if Drime refuses a batch, the gateway retries it one entry
+    at a time. Only entries Drime really refused are reported to PBS as failed and stay in the
+    index; everything else is deleted, so one bad entry no longer aborts a whole GC run.
   - Each thread's SQLite connection and Drime sockets are closed when the thread ends. The
     periodic stats line includes `open files`.
 

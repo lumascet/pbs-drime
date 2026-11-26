@@ -729,6 +729,43 @@ class GatewayTest(unittest.TestCase):
         cfg.port = 1  # nothing listens there
         self.assertEqual(gw.cmd_probe(cfg, args), 1)
 
+    def test_batch_delete_survives_drime_500(self):
+        # 2026-11-22: Drime answered a GC batch delete with HTTP 500 on every retry and the whole
+        # GC failed. Now the batch is retried entry by entry: only the entry Drime refuses stays,
+        # everything else is deleted, and index and Drime agree for every key.
+        keys = []
+        for i in range(150):  # two Drime delete batches (100 + 50)
+            data = f"gc-{i}".encode()
+            d = hashlib.sha256(data).hexdigest()
+            k = f".chunks/{d[:4]}/{d}"
+            self.assertEqual(self.pbs.request("PUT", k, body=data)[0], 200)
+            keys.append(k)
+        bad = keys[37]
+        bad_id = self.store.index.get(f"{STORE}/{bad}").entry_id
+        ids = {k: self.store.index.get(f"{STORE}/{k}").entry_id for k in keys}
+        self.mstate.delete_fail_ids = {bad_id}  # the rest of its batch is deleted, then 500
+        try:
+            objs = "".join(f"<Object><Key>{STORE}/{k}</Key></Object>" for k in keys)
+            body = f'<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>false</Quiet>{objs}</Delete>'.encode()
+            st, _, xml = self.pbs.request("POST", "", query=[("delete", "")], body=body)
+            self.assertEqual(st, 200, xml)
+            self.assertEqual(xml.count(b"<Deleted>"), len(keys) - 1)
+            self.assertEqual(xml.count(b"<Error>"), 1)
+            self.assertIn(f"<Error><Key>{STORE}/{bad}</Key>".encode(), xml)
+            for k in keys:
+                in_index = self.store.index.get(f"{STORE}/{k}") is not None
+                on_drime = ids[k] in self.mstate.entries
+                self.assertEqual((in_index, on_drime), (k == bad, k == bad), k)
+            self.assertEqual(self.pbs.request("GET", bad)[2], b"gc-37")
+            # single DELETE of the refused key: PBS gets a retryable error, not a fake success
+            self.assertEqual(self.pbs.request("DELETE", bad)[0], 503)
+        finally:
+            self.mstate.delete_fail_ids = set()
+        # the next GC deletes it
+        self.assertEqual(self.pbs.request("DELETE", bad)[0], 204)
+        self.assertIsNone(self.store.index.get(f"{STORE}/{bad}"))
+        self.assertNotIn(bad_id, self.mstate.entries)
+
     def test_unresponsive_drime_fails_within_deadline(self):
         # Drime accepts connections but answers nothing: PBS must get a 503 within
         # request_deadline, not after http_timeout x retries (could be > 30 min)

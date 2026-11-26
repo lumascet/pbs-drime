@@ -36,7 +36,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape as _xml_escape
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 log = logging.getLogger("drime-s3gw")
 
@@ -383,8 +383,10 @@ class Drime:
         time.sleep(delay)
 
     def call(self, method, path="", *, url=None, params=None, json_body=None, body=None,
-             headers=None, auth=True, rate_limited=True, retry="all", raw=False):
-        """retry='all' for idempotent requests, 'throttle' retries only on 429."""
+             headers=None, auth=True, rate_limited=True, retry="all", raw=False, retries=None):
+        """retry='all' for idempotent requests, 'throttle' retries only on 429.
+        retries: attempts after the first (default: the configured `retries`)."""
+        max_retries = self.cfg.retries if retries is None else retries
         if url is None:
             url = self.api + path
             if params:
@@ -407,7 +409,7 @@ class Drime:
             except (OSError, http.client.HTTPException) as e:
                 if isinstance(e, TimeoutError) or "timed out" in str(e):
                     _check_deadline()  # a timeout that used up the deadline ends here
-                if retry == "all" and attempt <= self.cfg.retries:
+                if retry == "all" and attempt <= max_retries:
                     log.debug("drime %s %s: %s, retrying", method, path or "<url>", e)
                     self.backoff(attempt)
                     continue
@@ -416,7 +418,7 @@ class Drime:
             if remaining is not None and remaining.isdigit() and int(remaining) < 300:
                 # close to Drime's per-minute budget: slow down before it starts refusing
                 time.sleep(0.5 * (1 - int(remaining) / 300) + 0.05)
-            if status in RETRY_STATUS and attempt <= self.cfg.retries and (retry == "all" or status == 429):
+            if status in RETRY_STATUS and attempt <= max_retries and (retry == "all" or status == 429):
                 log.debug("drime %s %s: HTTP %s, retrying", method, path or "<url>", status)
                 self.backoff(attempt, rh.get("retry-after"))
                 continue
@@ -602,21 +604,63 @@ class Drime:
         return None
 
     def delete(self, ids: list[int], forever: bool) -> None:
+        failed = self.delete_each(ids, forever)
+        if failed:
+            raise DrimeError(0, f"Drime could not delete {len(failed)} of {len(ids)} entries")
+
+    def delete_each(self, ids: list[int], forever: bool) -> set[int]:
+        """Delete entries and return the ids that may still be there. A batch Drime refuses is
+        retried one entry at a time, so one bad entry doesn't block the others. With `forever`,
+        entries go to the trash first and are then purged; an entry that reached the trash
+        counts as deleted even if purging it fails (it only waits in the trash longer).
+        Entries whose outcome is unknown (request_deadline reached) count as still there: a
+        later attempt finds them gone (422) or deletes them."""
+        failed: set[int] = set()
         for i in range(0, len(ids), 100):
             batch = ids[i:i + 100]
-            self._delete_batch(batch, False)
+            if _time_left() is not None and _time_left() <= 0:
+                failed |= set(batch)
+                continue
+            bad = self._delete_some(batch, False)
+            failed |= bad
             if forever:
-                self._delete_batch(batch, True)
+                trashed = [x for x in batch if x not in bad]
+                if trashed and self._delete_some(trashed, True):
+                    log.warning("Drime moved entries to the trash but could not purge all of them; "
+                                "they stay in the trash until Drime empties it")
+        return failed
 
-    def _delete_batch(self, ids, forever):
+    def _delete_some(self, ids: list[int], forever: bool, split: bool = True) -> set[int]:
+        """Returns the ids that may not be deleted. Never raises."""
         try:
-            res = self.call("POST", "/file-entries/delete",
+            self._delete_batch(ids, forever, retries=None if split else 1)
+            return set()
+        except DeadlineExceeded:
+            log.warning("delete of %d entr%s stopped at request_deadline", len(ids), "y" if len(ids) == 1 else "ies")
+            return set(ids)
+        except DrimeError as e:
+            if len(ids) == 1 or not split:
+                log.error("Drime could not delete entr%s %s: %s", "y" if len(ids) == 1 else "ies",
+                          ids[0] if len(ids) == 1 else len(ids), e)
+                return set(ids)
+            log.warning("deleting %d entries failed (%s); deleting them one by one", len(ids), e)
+            failed: set[int] = set()
+            for n, one in enumerate(ids):
+                left = _time_left()
+                if left is not None and left <= 0:
+                    return failed | set(ids[n:])
+                failed |= self._delete_some([one], forever, split=False)
+            return failed
+
+    def _delete_batch(self, ids, forever, retries=None):
+        try:
+            res = self.call("POST", "/file-entries/delete", retries=retries,
                             json_body={"entryIds": ids, "deleteForever": forever})
         except DrimeError as e:
             if e.status == 422 and "invalid" in e.message.lower():
                 if len(ids) > 1:  # find out which ones still exist
                     for one in ids:
-                        self._delete_batch([one], forever)
+                        self._delete_batch([one], forever, retries)
                 return  # already gone
             raise
         errors = res.get("errors") if isinstance(res, dict) else None
@@ -1403,12 +1447,16 @@ class Store:
             list(ex.map(check, objs))
         return stats
 
-    def delete(self, keys: list[str]) -> None:
+    def delete(self, keys: list[str]) -> list[str]:
+        """Delete objects. Returns the keys Drime refused to delete (they stay in the index);
+        all others are gone, also when only some of them could be deleted."""
         objs = [o for o in (self.index.get(k) for k in keys) if o is not None]
         if not objs:
-            return
+            return []
         with self._slot():
-            self.drime.delete([o.entry_id for o in objs], self.cfg.hard_delete)
+            failed = self.drime.delete_each([o.entry_id for o in objs], self.cfg.hard_delete)
+        left = [o.key for o in objs if o.entry_id in failed]
+        objs = [o for o in objs if o.entry_id not in failed]
         for o in objs:
             with self._key_lock(o.key):
                 self.index.delete_if(o.key, o.entry_id)
@@ -1417,6 +1465,7 @@ class Store:
                 self.index.delete_chunk_list(o.key)
         if self.readahead is not None:
             self.readahead.discard([o.key for o in objs])
+        return left
 
     def copy(self, src: str, dst: str) -> Obj:
         _, data = self.get(src)
@@ -1875,7 +1924,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method in ("GET", "HEAD"):
             return self._get(key, head=method == "HEAD")
         if method == "DELETE":
-            self.store.delete([key])
+            if self.store.delete([key]):
+                raise S3Error(503, "SlowDown", "Drime could not delete the object; try again later")
             self._send(204)
             return 204
         raise S3Error(405, "MethodNotAllowed", "method not allowed")
@@ -1961,13 +2011,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise S3Error(400, "MalformedXML", "at most 1000 keys per request")
         out = [f'<DeleteResult xmlns="{S3_NS}">']
         try:
-            self.store.delete(keys)
-            if not quiet:
-                out += [f"<Deleted><Key>{_x(k)}</Key></Deleted>" for k in keys]
+            left = set(self.store.delete(keys))
         except DrimeError as e:
             log.error("batch delete failed: %s", e)
-            out += [f"<Error><Key>{_x(k)}</Key><Code>InternalError</Code><Message>{_x(e)}</Message></Error>"
-                    for k in keys]
+            left, msg = set(keys), str(e)
+        else:
+            msg = "Drime could not delete this object; try again later"
+            if left:
+                log.error("batch delete: %d of %d objects could not be deleted", len(left), len(keys))
+        if not quiet:
+            out += [f"<Deleted><Key>{_x(k)}</Key></Deleted>" for k in keys if k not in left]
+        out += [f"<Error><Key>{_x(k)}</Key><Code>InternalError</Code><Message>{_x(msg)}</Message></Error>"
+                for k in keys if k in left]
         out.append("</DeleteResult>")
         self._send(200, _xml("".join(out)), ctype="application/xml")
         return 200

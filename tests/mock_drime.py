@@ -34,6 +34,8 @@ class State:
         self.corrupt_rate = 0.0  # fraction of uploads stored with one flipped byte (same size)
         self.hang = 0.0  # seconds every request (API and storage) waits before it is answered
         self.drop_rate = 0.0  # fraction of requests whose connection is closed without a response
+        # delete batches containing one of these ids: the other entries are deleted, then HTTP 500
+        self.delete_fail_ids: set[int] = set()
         self.calls: dict[str, int] = {}
         self.auth_leaks = 0
         self.alt_host = ""  # host:port used for download redirects
@@ -244,7 +246,10 @@ def make_handler(state: State):
                 if any(i not in state.entries for i in ids):
                     return self._json(422, {"message": "The entry ids is invalid."})
                 for i in ids:
-                    self._delete(i, j.get("deleteForever"))
+                    if i not in state.delete_fail_ids:
+                        self._delete(i, j.get("deleteForever"))
+                if state.delete_fail_ids.intersection(ids):
+                    return self._json(500, {"message": "Server Error"})
                 return self._json(200, {"status": "success"})
             if method == "POST" and p == "/file-entries/move":
                 j = json.loads(body)
